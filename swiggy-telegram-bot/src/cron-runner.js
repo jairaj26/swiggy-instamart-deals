@@ -157,6 +157,12 @@ async function runSubcategoryCampaign(campaignKey, campaignCfg, options = {}) {
     } else if (!alerts.length) {
       console.log(`[${campaignKey}] No items met the minimum discount threshold (${threshold}%) this run.`);
     }
+    const stats = items._scrapeStats;
+    if (stats && stats.totalExpected >= 10 && stats.pages < Math.ceil(stats.totalExpected * 0.5)) {
+      const pct = Math.round((stats.pages / stats.totalExpected) * 100);
+      console.warn(`[${campaignKey}] ⚠️ Low scrape coverage: ${stats.pages}/${stats.totalExpected} endpoints returned data (${pct}%). Alerts found were sent; marking worker failed for auto-retry.`);
+      return false;
+    }
     return true;
   } else {
     console.error(`[${campaignKey}] All retry attempts failed or returned 0 items.`);
@@ -173,6 +179,15 @@ async function main() {
 
   // Synchronize to :00:00 IST if runner booted early in pre-hour window
   await syncToHourMark(skipSync);
+
+  // Small per-worker jitter on GitHub Actions so parallel workers don't burst Swiggy on the exact same second
+  if (!skipSync && process.env.GITHUB_ACTIONS === 'true') {
+    const jitterMs = Math.floor(Math.random() * 15000);
+    if (jitterMs > 0) {
+      console.log(`[Sync] Adding ${(jitterMs / 1000).toFixed(1)}s startup jitter to reduce concurrent bursts.`);
+      await sleep(jitterMs);
+    }
+  }
 
   let bot = null;
   if (token && token !== 'your_bot_token_here') {

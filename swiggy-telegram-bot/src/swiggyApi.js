@@ -228,8 +228,8 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
     }
     await sleep(5500);
     if (navStatus === 202 || navStatus === 403 || navStatus === 429) {
-      console.warn(`[SwiggyAPI] Initial page returned HTTP ${navStatus}; waiting 4s for challenge/cooldown...`);
-      await sleep(4000);
+      console.warn(`[SwiggyAPI] Initial page returned HTTP ${navStatus}; waiting 8s for challenge/cooldown...`);
+      await sleep(8000);
     }
 
     if (options.onProgress) {
@@ -238,7 +238,7 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
       });
     }
 
-    const evaluateScrape = () => page.evaluate(async (m, sid, pid, secid, opt) => {
+    const evaluateScrape = (targetSubcategories, targetKeywords, budgetMs = 180000) => page.evaluate(async (m, sid, pid, secid, opt) => {
       const baseOrigin = (window.location?.origin && window.location.origin.startsWith('http'))
         ? window.location.origin
         : 'https://instamart.in';
@@ -415,7 +415,19 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
       }
 
       if (m === 'aisles') {
-        const stats = { statuses: {}, empty200: 0, lastError: null };
+        const stats = {
+          statuses: {},
+          empty200: 0,
+          empty200Sample: null,
+          lastError: null,
+          failedSubcategories: [],
+          failedKeywords: []
+        };
+        const deadline = Date.now() + (opt.budgetMs || 180000);
+
+        const isRetryableFailure = (res) =>
+          res.status === 429 || res.status === 403 || res.status === 202 || Boolean(res.empty200);
+
         const postJson = async (url, body) => {
           try {
             const res = await fetch(url, {
@@ -426,80 +438,95 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
             });
             const key = String(res.status);
             stats.statuses[key] = (stats.statuses[key] || 0) + 1;
-            const json = await res.json().catch(() => null);
+            const rawText = await res.text();
+            let json = null;
+            try { json = JSON.parse(rawText); } catch (e) {}
             if (res.status === 200 && json?.data) {
-              return { ok: true, status: res.status, json };
+              return { ok: true, status: res.status, empty200: false, json };
             }
-            if (res.status === 200 && !json?.data) {
+            const isEmpty200 = res.status === 200 && !json?.data;
+            if (isEmpty200) {
               stats.empty200++;
+              if (!stats.empty200Sample) {
+                stats.empty200Sample = {
+                  contentType: res.headers?.get('content-type') || '',
+                  length: rawText.length,
+                  wafAction: res.headers?.get('x-amzn-waf-action') || '',
+                  xCache: res.headers?.get('x-cache') || '',
+                  snippet: rawText.replace(/\s+/g, ' ').slice(0, 180)
+                };
+              }
             }
-            return { ok: false, status: res.status, json: null };
+            return { ok: false, status: res.status, empty200: isEmpty200, json: null };
           } catch (e) {
             stats.statuses.error = (stats.statuses.error || 0) + 1;
             stats.lastError = e.message || String(e);
-            return { ok: false, status: 0, json: null };
+            return { ok: false, status: 0, empty200: false, json: null };
           }
         };
 
         const runBatchWithRetry = async (entries, buildRequest, reportProgress) => {
           const pages = [];
-          const failed = [];
-          let consecutiveFails = 0;
-          let sawThrottle = false;
+          const passConfigs = [
+            { baseMin: 300, baseJitter: 200, throttleMin: 2000, rate429Min: 3000, cooldownMs: 7000, plainCooldownMs: 2000 },
+            { baseMin: 450, baseJitter: 250, throttleMin: 2000, rate429Min: 3000, cooldownMs: 10000, plainCooldownMs: 3000 },
+            { baseMin: 700, baseJitter: 300, throttleMin: 2500, rate429Min: 3500, cooldownMs: 0, plainCooldownMs: 0 }
+          ];
+          let pending = [...entries];
+          let budgetExhausted = false;
 
-          for (let i = 0; i < entries.length; i++) {
-            const entry = entries[i];
-            if (reportProgress && window.onBrowserProgress) {
-              await window.onBrowserProgress(i + 1, entries.length, entry.name);
-            }
-            const { url, body, meta } = buildRequest(entry);
-            const res = await postJson(url, body);
-            if (res.ok) {
-              consecutiveFails = 0;
-              res.json._meta = meta;
-              pages.push(res.json);
-            } else {
-              consecutiveFails++;
-              failed.push(entry);
-              if (res.status === 429 || res.status === 403 || res.status === 202) {
-                sawThrottle = true;
-                await pSleep((res.status === 429 ? 3000 : 2000) + Math.random() * 1200);
-              }
-              // Pause Pass 1 early on consecutive blocks so Pass 2 can recover after cooldown
-              if (consecutiveFails >= 5 && i < entries.length - 1) {
-                for (let j = i + 1; j < entries.length; j++) {
-                  failed.push(entries[j]);
-                }
+          for (let passIdx = 0; passIdx < passConfigs.length && pending.length > 0 && !budgetExhausted; passIdx++) {
+            const cfg = passConfigs[passIdx];
+            const nextPending = [];
+            let consecutiveFails = 0;
+            let sawThrottle = false;
+
+            for (let i = 0; i < pending.length; i++) {
+              const entry = pending[i];
+              if (Date.now() >= deadline) {
+                nextPending.push(...pending.slice(i));
+                budgetExhausted = true;
                 break;
               }
-            }
-            await pSleep(220 + Math.random() * 130);
-          }
-
-          if (failed.length > 0) {
-            await pSleep(sawThrottle ? 5000 : 1800);
-            for (const entry of failed) {
-              const { url, body, meta } = buildRequest(entry);
-              let res = await postJson(url, body);
-              if (!res.ok && (res.status === 429 || res.status === 403 || res.status === 202)) {
-                await pSleep(3500 + Math.random() * 1500);
-                res = await postJson(url, body);
+              if (passIdx === 0 && reportProgress && window.onBrowserProgress) {
+                await window.onBrowserProgress(i + 1, pending.length, entry.name);
               }
+              const { url, body, meta } = buildRequest(entry);
+              const res = await postJson(url, body);
               if (res.ok) {
+                consecutiveFails = 0;
                 res.json._meta = meta;
                 pages.push(res.json);
+              } else {
+                consecutiveFails++;
+                nextPending.push(entry);
+                if (isRetryableFailure(res)) {
+                  sawThrottle = true;
+                  const minWait = res.status === 429 ? cfg.rate429Min : cfg.throttleMin;
+                  await pSleep(minWait + Math.random() * 1200);
+                }
+                if (consecutiveFails >= 5 && i < pending.length - 1) {
+                  nextPending.push(...pending.slice(i + 1));
+                  break;
+                }
               }
-              await pSleep(450 + Math.random() * 250);
+              await pSleep(cfg.baseMin + Math.random() * cfg.baseJitter);
+            }
+
+            pending = nextPending;
+            if (pending.length > 0 && passIdx < passConfigs.length - 1 && !budgetExhausted && Date.now() < deadline) {
+              const waitMs = sawThrottle ? cfg.cooldownMs : cfg.plainCooldownMs;
+              if (waitMs > 0) await pSleep(waitMs);
             }
           }
 
-          return pages;
+          return { pages, failedEntries: pending };
         };
 
         const filterUrl = `${baseOrigin}/api/instamart/category-listing/filter/v2?storeId=${sid}&primaryStoreId=${pid}&secondaryStoreId=${secid}&pageNo=0&offset=0&page_name=category_listing_filter`;
         const searchUrl = `${baseOrigin}/api/instamart/search/v2?offset=0&ageConsent=false&voiceSearchTrackingId=&storeId=${sid}&primaryStoreId=${pid}&secondaryStoreId=${secid}`;
 
-        const subPages = await runBatchWithRetry(
+        const subResult = await runBatchWithRetry(
           opt.subcategories || [],
           (item) => ({
             url: filterUrl,
@@ -523,7 +550,11 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
           true
         );
 
-        const kwPages = await runBatchWithRetry(
+        if (subResult.failedEntries.length > 0 && (opt.searchKeywords || []).length > 0 && Date.now() < deadline) {
+          await pSleep(6000);
+        }
+
+        const kwResult = await runBatchWithRetry(
           opt.searchKeywords || [],
           (kw) => {
             const queryStr = typeof kw === 'string' ? kw : kw.query;
@@ -557,7 +588,16 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
           false
         );
 
-        return { rawPages: [...subPages, ...kwPages], stats, origin: baseOrigin };
+        stats.failedSubcategories = subResult.failedEntries.map((item) => item.name || item.category || '');
+        stats.failedKeywords = kwResult.failedEntries.map((kw) => (typeof kw === 'string' ? kw : kw.query));
+
+        return {
+          rawPages: [...subResult.pages, ...kwResult.pages],
+          failedSubEntries: subResult.failedEntries,
+          failedKeywordEntries: kwResult.failedEntries,
+          stats,
+          origin: baseOrigin
+        };
       }
 
       if (m === 'keywords') {
@@ -655,37 +695,102 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
       noiceCollections: NOICE_SUB_COLLECTIONS,
       categoryObj: options.categoryObj,
       keywordItems: options.keywordItems,
-      subcategories: options.subcategories,
-      searchKeywords: options.searchKeywords,
+      subcategories: targetSubcategories,
+      searchKeywords: targetKeywords,
+      budgetMs,
       dealType: options.dealType,
       onProgress: !!options.onProgress
     });
 
-    const logBrowserStats = (data, label) => {
+    const formatListSample = (arr, limit = 15) => {
+      if (!arr || arr.length === 0) return '';
+      const head = arr.slice(0, limit).join(', ');
+      return arr.length > limit ? `${head}, ... (+${arr.length - limit} more)` : head;
+    };
+
+    const logBrowserStats = (data, label, totalExpected = 0) => {
       if (!data?.stats) return;
       const statuses = data.stats.statuses || {};
+      const pageCount = (data.rawPages || []).length;
       const hasNon200 = Object.keys(statuses).some((k) => k !== '200');
-      if ((data.rawPages || []).length === 0 || hasNon200 || data.stats.empty200 > 0) {
+      const failedSubs = data.stats.failedSubcategories || [];
+      const failedKws = data.stats.failedKeywords || [];
+      if (pageCount === 0 || hasNon200 || data.stats.empty200 > 0 || failedSubs.length > 0 || failedKws.length > 0) {
+        const expectedLabel = totalExpected > 0 ? `/${totalExpected} (${Math.round((pageCount / totalExpected) * 100)}%)` : '';
         console.warn(
-          `[SwiggyAPI] ${label} (${options.campaignName || mode}) | Origin: ${data.origin} | Pages: ${(data.rawPages || []).length} | Statuses: ${JSON.stringify(statuses)}` +
+          `[SwiggyAPI] ${label} (${options.campaignName || mode}) | Origin: ${data.origin} | Pages: ${pageCount}${expectedLabel} | Statuses: ${JSON.stringify(statuses)}` +
           (data.stats.empty200 ? ` | Empty200: ${data.stats.empty200}` : '') +
           (data.stats.lastError ? ` | LastErr: ${data.stats.lastError}` : '')
         );
+        if (data.stats.empty200Sample) {
+          console.warn(`[SwiggyAPI] ${label} Empty200 sample: ${JSON.stringify(data.stats.empty200Sample)}`);
+        }
+        if (failedSubs.length > 0) {
+          console.warn(`[SwiggyAPI] ${label} Failed subcategories (${failedSubs.length}): ${formatListSample(failedSubs)}`);
+        }
+        if (failedKws.length > 0) {
+          console.warn(`[SwiggyAPI] ${label} Failed keywords (${failedKws.length}): ${formatListSample(failedKws)}`);
+        }
       }
     };
 
-    let scrapedData = await evaluateScrape();
-    logBrowserStats(scrapedData, 'Browser scrape');
+    const initialSubs = options.subcategories || [];
+    const initialKws = options.searchKeywords || [];
+    const totalExpected = mode === 'aisles' ? initialSubs.length + initialKws.length : 0;
 
-    if (mode === 'aisles' && (scrapedData.rawPages || []).length === 0) {
-      console.warn(`[SwiggyAPI] 0 pages scraped for ${options.campaignName || mode}; refreshing session and retrying once...`);
-      await sleep(4000);
-      await page.goto('https://instamart.in', { waitUntil: 'domcontentloaded', timeout: 35000 }).catch((e) => {
-        console.warn(`[SwiggyAPI] Recovery navigation warning (${mode}):`, e.message);
-      });
-      await sleep(5500);
-      scrapedData = await evaluateScrape();
-      logBrowserStats(scrapedData, 'Browser recovery scrape');
+    let scrapedData = await evaluateScrape(initialSubs, initialKws, 180000);
+    logBrowserStats(scrapedData, 'Browser scrape', totalExpected);
+
+    if (mode === 'aisles' && totalExpected > 0) {
+      const missingSubs = scrapedData.failedSubEntries || [];
+      const missingKws = scrapedData.failedKeywordEntries || [];
+      const missingCount = missingSubs.length + missingKws.length;
+      const gotPages = (scrapedData.rawPages || []).length;
+      const shouldRecover = gotPages === 0 || (missingCount > 5 && missingCount > Math.floor(totalExpected * 0.2));
+
+      if (shouldRecover && missingCount > 0) {
+        console.warn(
+          `[SwiggyAPI] Low coverage (${gotPages}/${totalExpected} pages, ${missingCount} missing) for ${options.campaignName || mode}; refreshing session and retrying missing endpoints...`
+        );
+        await sleep(6000);
+        let recNavStatus = null;
+        try {
+          const recNavRes = await page.goto('https://instamart.in', { waitUntil: 'domcontentloaded', timeout: 35000 });
+          recNavStatus = recNavRes ? recNavRes.status() : null;
+        } catch (e) {
+          console.warn(`[SwiggyAPI] Recovery navigation warning (${mode}):`, e.message);
+        }
+        await sleep(6000);
+        if (recNavStatus === 202 || recNavStatus === 403 || recNavStatus === 429) {
+          console.warn(`[SwiggyAPI] Recovery page returned HTTP ${recNavStatus}; waiting 6s for challenge/cooldown...`);
+          await sleep(6000);
+        }
+
+        const recoveryData = await evaluateScrape(missingSubs, missingKws, 120000);
+        const mergedPages = [...(scrapedData.rawPages || []), ...(recoveryData.rawPages || [])];
+        const mergedStatuses = { ...(scrapedData.stats?.statuses || {}) };
+        for (const [k, v] of Object.entries(recoveryData.stats?.statuses || {})) {
+          mergedStatuses[k] = (mergedStatuses[k] || 0) + v;
+        }
+        scrapedData = {
+          rawPages: mergedPages,
+          origin: recoveryData.origin || scrapedData.origin,
+          stats: {
+            statuses: mergedStatuses,
+            empty200: (scrapedData.stats?.empty200 || 0) + (recoveryData.stats?.empty200 || 0),
+            empty200Sample: scrapedData.stats?.empty200Sample || recoveryData.stats?.empty200Sample || null,
+            lastError: recoveryData.stats?.lastError || scrapedData.stats?.lastError || null,
+            failedSubcategories: recoveryData.stats?.failedSubcategories || [],
+            failedKeywords: recoveryData.stats?.failedKeywords || [],
+            pages: mergedPages.length,
+            totalExpected
+          }
+        };
+        logBrowserStats(scrapedData, 'Browser recovery scrape', totalExpected);
+      } else if (scrapedData.stats) {
+        scrapedData.stats.pages = gotPages;
+        scrapedData.stats.totalExpected = totalExpected;
+      }
     }
 
     const resultMap = new Map();
@@ -711,6 +816,9 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
 
     const allItems = Array.from(resultMap.values());
     allItems.sort((a, b) => b.discount - a.discount);
+    if (scrapedData?.stats) {
+      allItems._scrapeStats = scrapedData.stats;
+    }
     return allItems;
   } finally {
     await browser.close().catch(() => {});
